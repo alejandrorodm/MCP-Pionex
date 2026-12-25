@@ -6,7 +6,7 @@ import pytest
 
 from mcp_pionex.server import mcp
 
-EXPECTED_TOOL_COUNT = 56
+EXPECTED_TOOL_COUNT = 60
 
 
 @pytest.fixture(scope="module")
