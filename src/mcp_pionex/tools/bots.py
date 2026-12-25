@@ -6,9 +6,13 @@ spot grid behind PIONEX_MCP_BOTS_ENABLED; futures grid additionally behind
 PIONEX_MCP_FUTURES_ENABLED and capped by PIONEX_MCP_MAX_LEVERAGE.
 """
 
+import math
+
+from pionex_python.internal.PionexExceptions import REST_Exception
+
 from mcp_pionex import safety
 from mcp_pionex.actions import executor
-from mcp_pionex.client import bot_client
+from mcp_pionex.client import bot_client, markets_client
 from mcp_pionex.safety import (
     PREPARE,
     READ,
@@ -92,7 +96,225 @@ def _perp_symbol(base: str, quote: str) -> str:
     return f"{base[:-5]}_{quote}_PERP"
 
 
+def _live_price(symbol: str) -> float:
+    return float(markets_client().get_price(symbol, market_type="PERP"))
+
+
+def _running_grid(bu_order_id: str) -> dict:
+    """Live state of a RUNNING futures grid, flattened, plus its perp symbol."""
+    raw = bot_client().get_futures_grid_order(buOrderId=bu_order_id)["data"]
+    data = {**raw, **(raw.get("buOrderData") or {})}
+    status = str(data.get("status") or "").lower()
+    safety.require(status == "running",
+                   f"Bot {bu_order_id} is not running (status {status or 'unknown'}).")
+    base = str(raw.get("base") or "").upper()
+    if not base.endswith(".PERP"):
+        base += ".PERP"
+    data["symbol"] = _perp_symbol(base, str(raw.get("quote") or "USDT").upper())
+    return data
+
+
+def _dry_run(method, **kwargs) -> dict:
+    """Run an exchange *Check endpoint; raise with its reason if not feasible."""
+    data = method(check=True, **kwargs).get("data") or {}
+    safety.require(data.get("checkResult", True) is not False,
+                   f"Pionex rejects the change: {data.get('reason')}. Details: {data}")
+    return data
+
+
+def _prepare_grid_action(action: str, grid: dict, price: float, body: dict,
+                         summary: str, check: dict) -> dict:
+    prep = safety.prepare_action(
+        action, {"symbol": grid["symbol"], "price": price, "body": body},
+        f"{summary} Live price {price}. Exchange check: {check}")
+    prep["check"] = check
+    prep["price"] = price
+    return prep
+
+
+def _fresh_price(params: dict) -> float:
+    """Price at execution time; refuses if it drifted past the operator cap."""
+    price = _live_price(params["symbol"])
+    drift = abs(price - params["price"]) / params["price"] * 100.0
+    safety.require(
+        drift <= safety.SETTINGS.max_price_deviation_pct,
+        f"Price moved {drift:.2f}% since the preview ({params['price']} -> {price}). "
+        "Prepare the action again.")
+    return price
+
+
+@executor("adjust_futures_grid")
+def _execute_adjust_futures_grid(params: dict) -> dict:
+    require_futures()
+    return bot_client().adjust_futures_grid(
+        **{**params["body"], "openPrice": _fresh_price(params)})
+
+
+@executor("reduce_futures_grid")
+def _execute_reduce_futures_grid(params: dict) -> dict:
+    require_futures()
+    return bot_client().reduce_futures_grid(
+        **{**params["body"], "openPrice": _fresh_price(params)})
+
+
+@executor("set_futures_grid_tpsl")
+def _execute_set_futures_grid_tpsl(params: dict) -> dict:
+    require_futures()
+    _fresh_price(params)
+    return bot_client().update_futures_grid_trigger(**params["body"])
+
+
 def register(mcp):
+
+    # ---------------------------------------- running futures grid: changes
+
+    @mcp.tool(annotations=PREPARE)
+    @guarded("validation only — bot not modified")
+    def prepare_adjust_futures_grid(bu_order_id: str, top: str, bottom: str,
+                                    row: int) -> dict:
+        """STEP 1 of 2 to change the price range and grid levels of a RUNNING
+        futures grid, keeping the investment unchanged. Runs Pionex's
+        adjustParamsCheck and returns a confirmation token.
+
+        Use to move or widen a range. To add money use
+        prepare_invest_in_futures_grid.
+
+        Args:
+          bu_order_id: buOrderId from list_bot_orders.
+          top / bottom: new price bounds as strings, top > bottom > 0.
+          row: new grid levels (2-200).
+
+        Returns confirmation_token, summary and `check` (liquidation before and
+        after). Requires credentials, PIONEX_MCP_BOTS_ENABLED=true and
+        PIONEX_MCP_FUTURES_ENABLED=true."""
+        require_futures()
+        safety.require(float(top) > float(bottom) > 0,
+                       "top must be greater than bottom, both positive")
+        safety.require(2 <= int(row) <= 200, "row must be between 2 and 200")
+        grid = _running_grid(bu_order_id)
+        price = _live_price(grid["symbol"])
+        body = {"buOrderId": bu_order_id, "type": "adjust_params", "extraMargin": False,
+                "top": top, "bottom": bottom, "row": int(row), "keepInvestment": True}
+        check = _dry_run(bot_client().adjust_futures_grid, **body, openPrice=price)
+        return _prepare_grid_action(
+            "adjust_futures_grid", grid, price, body,
+            f"Change futures grid {bu_order_id} ({grid['symbol']}): range "
+            f"[{grid.get('bottom')}, {grid.get('top')}] x{grid.get('row')} -> "
+            f"[{bottom}, {top}] x{row}.", check)
+
+    @mcp.tool(annotations=PREPARE)
+    @guarded("validation only — nothing invested")
+    def prepare_invest_in_futures_grid(bu_order_id: str,
+                                       quote_investment: str) -> dict:
+        """STEP 1 of 2 to ADD investment (and therefore position) to a RUNNING
+        futures grid. Runs adjustParamsCheck and returns a confirmation token.
+
+        Args:
+          bu_order_id: buOrderId from list_bot_orders.
+          quote_investment: amount to add in quote currency, string; ≤
+            PIONEX_MCP_MAX_ORDER_NOTIONAL.
+
+        Returns confirmation_token, summary and `check` (liquidation before and
+        after). Requires credentials, PIONEX_MCP_BOTS_ENABLED=true and
+        PIONEX_MCP_FUTURES_ENABLED=true."""
+        require_futures()
+        amount = float(quote_investment)
+        safety.check_notional_cap(amount, "prepare_invest_in_futures_grid")
+        grid = _running_grid(bu_order_id)
+        safety.check_leverage(math.ceil(float(grid.get("leverage") or 0)))
+        price = _live_price(grid["symbol"])
+        body = {"buOrderId": bu_order_id, "type": "invest_in", "extraMargin": False,
+                "quoteInvestment": amount}
+        check = _dry_run(bot_client().adjust_futures_grid, **body, openPrice=price)
+        return _prepare_grid_action(
+            "adjust_futures_grid", grid, price, body,
+            f"Add {quote_investment} (quote) to futures grid {bu_order_id} "
+            f"({grid['symbol']}, x{grid.get('leverage')}).", check)
+
+    @mcp.tool(annotations=PREPARE)
+    @guarded("validation only — position untouched")
+    def prepare_reduce_futures_grid(bu_order_id: str, percent: int) -> dict:
+        """STEP 1 of 2 to REDUCE the position of a RUNNING futures grid. Runs
+        reduceCheck and returns a confirmation token.
+
+        Args:
+          bu_order_id: buOrderId from list_bot_orders.
+          percent: 1-100, share of the MAXIMUM reduction Pionex allows now (not
+            of the whole position). The check shows the resulting amount.
+
+        Returns confirmation_token, summary and `check` (reduceAmount, PnL, fee,
+        liquidation before and after). Requires credentials,
+        PIONEX_MCP_BOTS_ENABLED=true and PIONEX_MCP_FUTURES_ENABLED=true."""
+        require_futures()
+        safety.require(1 <= int(percent) <= 100, "percent must be between 1 and 100")
+        grid = _running_grid(bu_order_id)
+        price = _live_price(grid["symbol"])
+        check_reduce = bot_client().reduce_futures_grid
+        # First call only to learn the maximum: it may fail as "too small".
+        try:
+            probe = check_reduce(buOrderId=bu_order_id, openPrice=price, reduceNum=1,
+                                 check=True).get("data") or {}
+        except REST_Exception as exc:
+            probe = (getattr(exc, "response", None) or {}).get("data") or {}
+            if not probe.get("maxReduceNum"):
+                raise
+        num = math.floor(int(probe.get("maxReduceNum") or 0) * int(percent) / 100)
+        safety.require(num >= 1,
+                       f"{percent}% is below the minimum reduction "
+                       f"(maxReduceNum={probe.get('maxReduceNum')}, {probe.get('reason')}).")
+        body = {"buOrderId": bu_order_id, "reduceNum": num}
+        check = _dry_run(check_reduce, **body, openPrice=price)
+        return _prepare_grid_action(
+            "reduce_futures_grid", grid, price, body,
+            f"Reduce futures grid {bu_order_id} ({grid['symbol']}) by {percent}% of the "
+            f"maximum (reduceNum={num}, amount {check.get('reduceAmount')}).", check)
+
+    @mcp.tool(annotations=PREPARE)
+    @guarded("validation only — triggers unchanged")
+    def prepare_set_futures_grid_tpsl(bu_order_id: str, take_profit: str = "",
+                                      stop_loss: str = "",
+                                      clear_take_profit: bool = False,
+                                      clear_stop_loss: bool = False) -> dict:
+        """STEP 1 of 2 to set, change or clear the take-profit / stop-loss
+        trigger prices of a RUNNING long or short futures grid. Pionex has no
+        dry run for this: levels are validated against the live price.
+
+        Args:
+          bu_order_id: buOrderId from list_bot_orders.
+          take_profit / stop_loss: trigger prices as strings; empty = unchanged.
+          clear_take_profit / clear_stop_loss: true to remove that trigger.
+
+        Returns confirmation_token and summary. Requires credentials,
+        PIONEX_MCP_BOTS_ENABLED=true and PIONEX_MCP_FUTURES_ENABLED=true."""
+        require_futures()
+        grid = _running_grid(bu_order_id)
+        trend = str(grid.get("trend") or "").lower()
+        safety.require(trend in ("long", "short"),
+                       "Price TP/SL is only supported here for long or short grids.")
+        price = _live_price(grid["symbol"])
+        sign = 1 if trend == "long" else -1
+        items = []
+        for kind, value, clear, side in (("stop_profit", take_profit, clear_take_profit, sign),
+                                         ("stop_loss", stop_loss, clear_stop_loss, -sign)):
+            safety.require(not (value and clear), f"{kind}: set a price or clear it, not both")
+            if value:
+                safety.require(float(value) > 0 and (float(value) - price) * side > 0,
+                               f"{kind} {value} is on the wrong side of the price {price} "
+                               f"for a {trend} grid: it would trigger at once.")
+            if value or clear:
+                items.append({"type": kind, "stop_type": "price", "value": value})
+        safety.require(bool(items), "Provide take_profit, stop_loss or a clear flag.")
+        liq = float(grid.get("liquidationPrice") or 0)
+        if stop_loss and liq:
+            safety.require((float(stop_loss) - liq) * sign > 0,
+                           f"stop_loss {stop_loss} is beyond the liquidation price {liq}: "
+                           "it would never protect the position.")
+        return _prepare_grid_action(
+            "set_futures_grid_tpsl", grid, price,
+            {"buOrderId": bu_order_id, "items": items},
+            f"Set triggers on futures grid {bu_order_id} ({grid['symbol']}, {trend}): {items} "
+            f"(current TP {grid.get('profitStop') or 'none'}, SL {grid.get('lossStop') or 'none'}).",
+            {"liquidationPrice": liq or None})
 
     # ------------------------------------------------------------------ reads
 
