@@ -28,3 +28,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_pionex"]
+
+[tool.uv.sources]
+# pionex_py 1.3.0 aún no está en PyPI: quitar al publicarlo.
+pionex_py = { git = "https://github.com/alejandrorodm/pionex_py", rev = "4d698fa69c19d176e855ec407aad49607a97fb05" }
