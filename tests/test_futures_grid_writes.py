@@ -154,6 +154,8 @@ def test_gates_closed_and_bot_not_running(fake, monkeypatch, tool, args):
      {"checkResult": False, "reason": "REDUCE_TOO_MUCH"}),
     ("prepare_set_futures_grid_tpsl", {"stop_loss": "90"}, "update_futures_grid_trigger",
      {"result": 5}),
+    ("prepare_set_futures_grid_tpsl", {"stop_loss": "90"}, "update_futures_grid_trigger",
+     {"result": 1}),
 ])
 def test_refusal_inside_data_is_not_success(fake, monkeypatch, tool, args, method, data):
     prep = call(tool, bu_order_id="1", **args)
@@ -166,3 +168,10 @@ def test_tpsl_levels_are_rechecked_at_execution(fake, monkeypatch):
     monkeypatch.setattr(bots, "_live_price", lambda symbol: 143.0)   # within the drift cap
     assert not confirm(prep)["ok"]
     assert fake.writes() == []
+
+
+def test_zero_liquidation_price_falls_back_to_estimate(fake, monkeypatch):
+    live = fake.get_futures_grid_order("1")["data"]
+    live["buOrderData"].update(liquidationPrice="0", estimateLiquidationPriceDown="130")
+    monkeypatch.setattr(fake, "get_futures_grid_order", lambda buOrderId: {"data": live})
+    assert not call("prepare_set_futures_grid_tpsl", bu_order_id="1", stop_loss="120")["ok"]

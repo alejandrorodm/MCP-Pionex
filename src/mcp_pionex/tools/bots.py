@@ -120,7 +120,8 @@ def _applied(response: dict) -> dict:
     data = response.get("data") or {}
     safety.require(data.get("checkResult", True) is not False,
                    f"Pionex did NOT apply the change: {data.get('reason')}.")
-    safety.require(data.get("result") in (None, 0, True),
+    # Integer RPC code, 0 = applied. Not `in (0, True)`: 1 == True in Python.
+    safety.require(data.get("result") in (None, 0),
                    f"Pionex did NOT apply the change: RPC result {data.get('result')}.")
     return response
 
@@ -327,9 +328,10 @@ def register(mcp):
                 items.append({"type": kind, "stop_type": "price", "value": value})
         safety.require(bool(items), "Provide take_profit, stop_loss or a clear flag.")
         _check_levels(items, price, trend)
-        liq = float(grid.get("liquidationPrice")
-                    or grid.get("estimateLiquidationPriceDown" if sign == 1
-                                else "estimateLiquidationPriceUp") or 0)
+        # Figures come as text: "0" is truthy, so convert before falling back.
+        liq = (float(grid.get("liquidationPrice") or 0)
+               or float(grid.get("estimateLiquidationPriceDown" if sign == 1
+                                 else "estimateLiquidationPriceUp") or 0))
         if stop_loss and liq:
             safety.require((float(stop_loss) - liq) * sign > 0,
                            f"stop_loss {stop_loss} is beyond the liquidation price {liq}: "
