@@ -49,6 +49,7 @@ def fake(monkeypatch, tmp_path):
     bot = FakeBot()
     monkeypatch.setattr(bots, "bot_client", lambda: bot)
     monkeypatch.setattr(bots, "_live_price", lambda symbol: 150.0)
+    monkeypatch.setattr(safety, "verify_symbol", lambda symbol, market_type="SPOT": None)
     monkeypatch.setattr(safety, "SETTINGS", dataclasses.replace(
         safety.SETTINGS, api_key="k", api_secret="s", bots_enabled=True, futures_enabled=True,
         max_order_notional=100.0, max_leverage=5, max_price_deviation_pct=5.0,
@@ -145,4 +146,23 @@ def test_gates_closed_and_bot_not_running(fake, monkeypatch, tool, args):
     monkeypatch.setattr(safety, "SETTINGS", on)
     fake.status = "canceled"
     assert not call(tool, bu_order_id="1", **args)["ok"]
+    assert fake.writes() == []
+
+
+@pytest.mark.parametrize("tool,args,method,data", [
+    ("prepare_reduce_futures_grid", {"percent": 50}, "reduce_futures_grid",
+     {"checkResult": False, "reason": "REDUCE_TOO_MUCH"}),
+    ("prepare_set_futures_grid_tpsl", {"stop_loss": "90"}, "update_futures_grid_trigger",
+     {"result": 5}),
+])
+def test_refusal_inside_data_is_not_success(fake, monkeypatch, tool, args, method, data):
+    prep = call(tool, bu_order_id="1", **args)
+    monkeypatch.setattr(fake, method, lambda **kw: {"result": True, "data": data})
+    assert not confirm(prep)["ok"]
+
+
+def test_tpsl_levels_are_rechecked_at_execution(fake, monkeypatch):
+    prep = call("prepare_set_futures_grid_tpsl", bu_order_id="1", stop_loss="145")
+    monkeypatch.setattr(bots, "_live_price", lambda symbol: 143.0)   # within the drift cap
+    assert not confirm(prep)["ok"]
     assert fake.writes() == []

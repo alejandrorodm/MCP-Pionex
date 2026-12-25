@@ -114,6 +114,30 @@ def _running_grid(bu_order_id: str) -> dict:
     return data
 
 
+def _applied(response: dict) -> dict:
+    """A write can answer result=true and still refuse inside `data`
+    (reduce: checkResult/reason; trigger update: an RPC `result` code)."""
+    data = response.get("data") or {}
+    safety.require(data.get("checkResult", True) is not False,
+                   f"Pionex did NOT apply the change: {data.get('reason')}.")
+    safety.require(data.get("result") in (None, 0, True),
+                   f"Pionex did NOT apply the change: RPC result {data.get('result')}.")
+    return response
+
+
+def _check_levels(items: list, price: float, trend: str) -> None:
+    """A trigger on the wrong side of the price would close the bot at once."""
+    sign = 1 if trend == "long" else -1
+    for item in items:
+        if not item["value"]:
+            continue
+        side = sign if item["type"] == "stop_profit" else -sign
+        safety.require(
+            float(item["value"]) > 0 and (float(item["value"]) - price) * side > 0,
+            f"{item['type']} {item['value']} is on the wrong side of the price {price} "
+            f"for a {trend} grid: it would trigger at once.")
+
+
 def _dry_run(method, **kwargs) -> dict:
     """Run an exchange *Check endpoint; raise with its reason if not feasible."""
     data = method(check=True, **kwargs).get("data") or {}
@@ -123,9 +147,9 @@ def _dry_run(method, **kwargs) -> dict:
 
 
 def _prepare_grid_action(action: str, grid: dict, price: float, body: dict,
-                         summary: str, check: dict) -> dict:
+                         summary: str, check: dict, **extra) -> dict:
     prep = safety.prepare_action(
-        action, {"symbol": grid["symbol"], "price": price, "body": body},
+        action, {"symbol": grid["symbol"], "price": price, "body": body, **extra},
         f"{summary} Live price {price}. Exchange check: {check}")
     prep["check"] = check
     prep["price"] = price
@@ -146,22 +170,22 @@ def _fresh_price(params: dict) -> float:
 @executor("adjust_futures_grid")
 def _execute_adjust_futures_grid(params: dict) -> dict:
     require_futures()
-    return bot_client().adjust_futures_grid(
-        **{**params["body"], "openPrice": _fresh_price(params)})
+    return _applied(bot_client().adjust_futures_grid(
+        **{**params["body"], "openPrice": _fresh_price(params)}))
 
 
 @executor("reduce_futures_grid")
 def _execute_reduce_futures_grid(params: dict) -> dict:
     require_futures()
-    return bot_client().reduce_futures_grid(
-        **{**params["body"], "openPrice": _fresh_price(params)})
+    return _applied(bot_client().reduce_futures_grid(
+        **{**params["body"], "openPrice": _fresh_price(params)}))
 
 
 @executor("set_futures_grid_tpsl")
 def _execute_set_futures_grid_tpsl(params: dict) -> dict:
     require_futures()
-    _fresh_price(params)
-    return bot_client().update_futures_grid_trigger(**params["body"])
+    _check_levels(params["body"]["items"], _fresh_price(params), params["trend"])
+    return _applied(bot_client().update_futures_grid_trigger(**params["body"]))
 
 
 def register(mcp):
@@ -192,6 +216,7 @@ def register(mcp):
                        "top must be greater than bottom, both positive")
         safety.require(2 <= int(row) <= 200, "row must be between 2 and 200")
         grid = _running_grid(bu_order_id)
+        safety.verify_symbol(grid["symbol"], market_type="PERP")
         price = _live_price(grid["symbol"])
         body = {"buOrderId": bu_order_id, "type": "adjust_params", "extraMargin": False,
                 "top": top, "bottom": bottom, "row": int(row), "keepInvestment": True}
@@ -222,6 +247,7 @@ def register(mcp):
         safety.check_notional_cap(amount, "prepare_invest_in_futures_grid")
         grid = _running_grid(bu_order_id)
         safety.check_leverage(math.ceil(float(grid.get("leverage") or 0)))
+        safety.verify_symbol(grid["symbol"], market_type="PERP")
         price = _live_price(grid["symbol"])
         body = {"buOrderId": bu_order_id, "type": "invest_in", "extraMargin": False,
                 "quoteInvestment": amount}
@@ -294,17 +320,16 @@ def register(mcp):
         price = _live_price(grid["symbol"])
         sign = 1 if trend == "long" else -1
         items = []
-        for kind, value, clear, side in (("stop_profit", take_profit, clear_take_profit, sign),
-                                         ("stop_loss", stop_loss, clear_stop_loss, -sign)):
+        for kind, value, clear in (("stop_profit", take_profit, clear_take_profit),
+                                   ("stop_loss", stop_loss, clear_stop_loss)):
             safety.require(not (value and clear), f"{kind}: set a price or clear it, not both")
-            if value:
-                safety.require(float(value) > 0 and (float(value) - price) * side > 0,
-                               f"{kind} {value} is on the wrong side of the price {price} "
-                               f"for a {trend} grid: it would trigger at once.")
             if value or clear:
                 items.append({"type": kind, "stop_type": "price", "value": value})
         safety.require(bool(items), "Provide take_profit, stop_loss or a clear flag.")
-        liq = float(grid.get("liquidationPrice") or 0)
+        _check_levels(items, price, trend)
+        liq = float(grid.get("liquidationPrice")
+                    or grid.get("estimateLiquidationPriceDown" if sign == 1
+                                else "estimateLiquidationPriceUp") or 0)
         if stop_loss and liq:
             safety.require((float(stop_loss) - liq) * sign > 0,
                            f"stop_loss {stop_loss} is beyond the liquidation price {liq}: "
@@ -314,7 +339,10 @@ def register(mcp):
             {"buOrderId": bu_order_id, "items": items},
             f"Set triggers on futures grid {bu_order_id} ({grid['symbol']}, {trend}): {items} "
             f"(current TP {grid.get('profitStop') or 'none'}, SL {grid.get('lossStop') or 'none'}).",
-            {"liquidationPrice": liq or None})
+            {"liquidationPrice": liq or None,
+             **{k: grid.get(k) for k in ("profitStop", "profitStopType",
+                                         "lossStop", "lossStopType")}},
+            trend=trend)
 
     # ------------------------------------------------------------------ reads
 
